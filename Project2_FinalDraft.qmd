@@ -1,0 +1,197 @@
+---
+title: "Project 2: Final Draft"
+format:
+  typst:
+    toc: true
+    toc-depth: 4
+    toc-expand: true
+knitr:
+  opts_chunk:
+    dev: svglite
+---
+
+```{r}
+library(dplyr)
+library(ggplot2)
+library(readr)
+library(tidyr)
+library(purrr)
+library(factoextra)
+library(gt)
+library(ggpubr)
+
+load("GeneDataFrame.RData")
+load("DESeq2.RData")
+load("CleanedCounts.RData")
+load("TF_Metadata.RData")
+```
+
+# Introduction
+
+Hybrid yeasts often show more resilience to stressful environments than parental species, which is theorized to be because of the increased genetic diversity of hybrids. The molecular mechanism, however, is not well understood. This study includes samples of yeast from two yeast species: cer (Saccharomyces cerevisiae, brewer's yeast), and par (Saccharomyces paradoxus, a wild yeast that is not used for brewing), as well as from hyb, the first generation (F1) hybrid that results from crossing cer and par. The yeast are introduced to a low nitrogen environment, which causes changes in gene expression as a response to stress.
+
+In addition to the environment, this dataset also includes 46 transcription factor deletions from cer, par, and hyb. There aren't perfectly 46 transcription factors in the dataset however since some deletions were lethal.
+
+The transcriptional response is measured over three timepoints: 0 (normal nitrogen), 60 minutes after nitrogen depletion, and 960 minutes after nitrogen depletion.
+
+The transcriptional response of each gene is recorded in the columns cer, par, and hyb as one of these five values:
+
+- none = no change in gene expression
+- early = significant change between timepoints 1 and 2
+- late = significant change between timepoints 2 and 3
+- both = significant change between timepoints 1 and 2 and between 2 and 3
+- gradual = significant change between timepoints 1 and 3, but not between 1 and 2 or 2 and 3
+
+For this dataset, I wanted to explore how hybrids respond compared to cer and par parents. In particular, my research question is: does hybrid yeast adaptability to stressful conditions mimic that of its parents cer, par, a combination of both, or something else entirely at different expression timings?
+
+# Results and Discussion
+## Checking data validity
+
+To begin with, we will first create a lineplot to visualize if our genedf and collapsed dataframe have accurate data labels for our 5 expression timings.
+
+```{r}
+genedf |>
+  pivot_longer(c(cer, par, hyb), names_to = "organism", values_to = "category") |>
+  filter(!is.na(category)) |>
+  slice_sample(n = 50, by = c(organism, category)) |>
+  inner_join(collapsed, by = c("gene_name", "organism")) |>
+  ggplot(aes(factor(time_point_num), mean_expr,
+             group = interaction(gene_name, allele), color = category)) +
+  geom_line(alpha = 0.5) +
+  stat_summary(aes(group = category), fun = mean, geom = "line", color = "black", linewidth = 1) +
+  facet_grid(organism ~ factor(category, c("none", "early", "late", "both", "gradual")),
+             scales = "free_y") +
+  labs(x = "Minutes after nitrogen depletion", y = "Mean expression")
+```
+
+We can observe the true expression values seem to align, as we can see that none has little to no mean expression, early has a larger change in expression at 0-60 then levels out, late has a larger change in expression at 60-960, both has large changes in expression in both. Gradual is a little hard to judge but it seems to have expression from 0-960.
+
+However, cer, hyb, and par seem to have varying patterns of expression, and hyb matches with either cer or par more depending on the timing. For example, cer and hyb share similar curves for early, but for late and both, hyb and par share more similar shapes.
+
+## Hybrids show early expression more aligned with cer than par using mean expression
+
+We can look at the difference in expression between 0 and 960 minutes for our 3 yeast strains to see whether the trend we observed from our line plot holds up, using a hypothesis test to see if the difference is significant:
+
+```{r}
+early_expr <- genedf |>
+  pivot_longer(c(cer, par, hyb), names_to = "organism", values_to = "category") |>
+  filter(category == "early") |>
+  inner_join(filter(collapsed, allele == organism, time_point_num %in% c(0, 960)),
+             by = c("gene_name", "organism")) |>
+  pivot_wider(id_cols = c(gene_name, organism), names_from = time_point_num,
+              values_from = mean_expr, names_prefix = "tp") |>
+  mutate(direction = ifelse(tp960 < tp0, "Lower", "Higher"))
+
+ggplot(early_expr, aes(organism, fill =  direction)) +
+  geom_bar(position = "fill") +
+  geom_text(aes(label = after_stat(count)), stat = "count", position = position_fill(vjust = 0.5)) +
+  scale_x_discrete(labels = \(x) paste0(x, "\n(n = ", table(early_expr$organism)[x], ")")) +
+  labs(x = "Yeast", y = "Proportion of early responding genes", fill = "Expression at 960 min")
+
+chisq.test(table(early_expr$organism, early_expr$direction))
+```
+The ratio of hyb and cer for early responders are very similar down to the ratio of genes, while, as seen in our Chi-square test, there is a significant difference between those two and the par with higher expression. Does that mean that hyb and cer share similar responses for early responses to low nitrogen conditions?
+
+## Hybrids are overall more correlated with par using cor_cer and cor_par
+
+Two statistics provided in our table that is very helpful for this is cor_cer and cor_par. These tell us the correlation of our hybrid to that respective parent, ranging from -1 to 1. Before creating a plot of hybrid correlation to cer and par, we can take a look at what the correlation values to like, to get a sense of how we should approach our correlation plot.
+
+```{r}
+genedf |>
+  filter(!is.na(cor_cer), !is.na(cor_par), hyb != "none") |>
+  ggplot(aes(cor_cer, cor_par)) +
+  geom_point(alpha = 0.3) +
+  facet_wrap(~ hyb) +
+  labs(x = "Hybrid correlation with cer", y = "Hybrid correlation with par")
+```
+Unfortunately, most of our hybrids seem to be highly correlated with both parents (top right corner being 1.0 cor for both), with only a few being only cer or only par. For our late hybrids, for example, the difference between cor_cer and cor_par is only around 0.1 to 0.2 for the non-clumped points (with one outlier). Therefore, for the cor_cer vs. cor_par plot, I decided to use a cutoff difference that was rather small (0.2 to -0.2).
+
+```{r}
+lvls <- c("total", "early", "late", "both", "gradual")
+all <- genedf |>
+  filter(!is.na(cor_cer), !is.na(cor_par), hyb %in% lvls[-1]) |>
+  mutate(better = cut(cor_cer - cor_par, c(-Inf, -0.2, 0.2, Inf), c("par", "similar", "cer")),
+         group = map(hyb, \(h) c(h, "total"))) |>
+  unnest(group) |>
+  mutate(group = factor(group, lvls))
+
+ggplot(all, aes(group, fill = better)) +
+  geom_bar(position = "fill") +
+  geom_text(aes(label = after_stat(count)), stat = "count", position = position_fill(vjust = 0.5)) +
+  scale_x_discrete(labels = \(x) paste0(x, "\n(n = ", table(all$group)[x], ")")) +
+  scale_fill_manual(values = c(cer = "orange", par = "lightblue", similar = "grey")) +
+  labs(x = "Hybrid response category", y = "Proportion of genes", fill = "Better preserved")
+```
+
+From our table, we see that a high frequency of the hybrids largely correlate to their parents. On average, par is slightly more conserved than cer, particularly for the gradually adapting hybrids. Both only has 5 data points so it shouldn't be used for analysis.
+
+However, it is hard to form a concrete conclusion about our question from these plots alone. Something may be causing hyb to correlate more to par than cer if the gene changes gradually, but this might just be a result of there being much more gradual points (since the definition of gradual is very broad in our data). It also seems to contradict our first plot, where early hybrids were observed to be more similar to cer in expression.
+
+## PCA analysis shows hybrids have a distinct difference from both parents
+
+To improve our insights into our hyb and parent relationships, we can use a PCA plot to visually observe how our data is clustering, which will give us a more complete understanding of how the hybrid expression is different.
+
+Some data processing to prepare the dataset for PCA analysis below:
+
+```{r}
+pcadf <- TFdeldf |>
+  pivot_wider(id_cols = c(deletion, organism, allele, timepoint),
+              names_from = gene_name, values_from = lfc)
+pca_mat <- pcadf |> select(-deletion, -organism, -allele, -timepoint) |>
+  as.matrix()
+pca_mat <- pca_mat[, colSums(is.na(pca_mat)) == 0]
+pca_res <- prcomp(pca_mat)
+plotdf <- as_tibble(pca_res$x) |>
+  bind_cols(select(pcadf, deletion, organism, allele, timepoint))
+```
+
+```{r}
+#| label: fig-pca
+p12 <- ggplot(plotdf, aes(PC1, PC2, color = organism, shape = timepoint)) +
+  geom_point(alpha = 0.6) + theme_bw() + ggtitle("PC1 and PC2")
+p34 <- ggplot(plotdf, aes(PC3, PC4, color = organism, shape = timepoint)) +
+  geom_point(alpha = 0.6) + theme_bw() + ggtitle("PC3 and PC4")
+ggarrange(p12, p34, nrow = 1, ncol = 2, common.legend = TRUE)
+```
+
+From our initial PCA plot, we can observe a few things. In particular:
+
+* PC3 and PC4 have a distinct pattern, with cer, par, and hyb forming clusters (unlike in PC1 and PC2). Cer and par having negative and positive PC4 values respectively, while hyb shares both parts of PC4. Cer and par share a positive PC3 value whereas the negative PC3 values are occupied by hyb. 
+
+* TP1 (circle) seems to be trending more towards a negative PC2 while TP2 and TP3 (triangle and square) are trending more towards a positive PC2.
+
+## PCA loadings show that specific types of genes predominate the analysis
+
+To dive deeper into our PC analysis, we can also visualize our PCA loadings, isolating our top group of genes to see if they may be the driving force behind the majority of the difference.
+
+```{r}
+fviz_pca_var(pca_res, axes = c(3, 4),
+             select.var = list(contrib = 25),
+             col.var = "contrib", repel = TRUE)
+```
+
+Then, we can look at some of these genes in the Saccharomyces Genome Database to see what might be some of our key genes that influence our PCA the most:
+
+* YPL130W: Required for the formation of prospore membranes, which are used during sporulation - a process that occurs when yeast is triggered by environmental stress like lack of nitrogen
+
+* YFL055W: "Low-affinity amino acid permease; may act to supply the cell with amino acids as nitrogen source in nitrogen-poor conditions"
+
+* YNL282W: "increases the activity and thermal stability of the RNase P complex... relocalizes to the cytosol in response to hypoxia"
+
+* YNR060W: "reduces a specific subset of siderophore-bound iron... expression induced by low iron levels"
+
+* YIR028W: "Allantoin permease... expression sensitive to nitrogen catabolite repression and induced by allophanate"
+
+It seems that these genes share a common thread - they are all expression sensitive/activated under environmental stress! 
+
+Of note, a few of these genes had unknown function listed in the SGD, which means we can't definitely conclude that all the high impact genes have to do with stress. However, of the ones we can identify, the majority of the genes deal with stress in some fashion.
+
+Interestingly, it seems that most of the genes that we know the function of in the positive PC3 direction are related to oxygen and heme (iron); could PC3 be related to the regulation of oxygen levels?
+
+* Additionally, this may mean that hybrids could be less reliant on the proteins that turn on during oxygen deficiency, since hybrids skew entirely towards the negative PC3.
+
+# Conclusion
+
+In conclusion, we see that while hybrid yeast do share a lot of correlation with their cerevisiae and paradoxus parents, they have marked differences in the genes they express. In our first plots as well as our PC4 plot, we observed that hybrids combine responses of both cer and par, and their responses can change depending on the timing of gene expression i.e. for early-expressing genes, they follow their cer parents in terms of mean expression, and for late-expressing genes they seem to be more aligned to par.
+
+From our PC3 analysis and gene lookup, we found that the difference in PC3 that separates hybrids and their parents seems to be that a lot of oxygen, iron, and heme-related genes skew in the positive PC3 direction while hybrids skew strictly towards the negative. While this is strictly hypothetical, as we only have a few genes to observe, it is possible that it may not even be the adaptation to nitrogen that separates our hybrids and parents, as nitrogen-dependent genes were found in both directions of PC3, and the different expression may be a byproduct of another genetic interaction entirely.
